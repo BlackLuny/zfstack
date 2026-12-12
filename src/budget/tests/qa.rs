@@ -3,6 +3,90 @@
 use super::*;
 
 #[test]
+fn lone_physical_waiter_needs_peer_room_and_wakes_after_unlock() {
+    struct Probe {
+        global: Weak<GlobalBudget>,
+        calls: AtomicUsize,
+    }
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            let global = self.global.upgrade().unwrap();
+            let _allocation = global.allocation_lock.try_lock().unwrap();
+            assert!(global.physical_waiters.try_lock().unwrap().is_empty());
+            assert_eq!(global.physical_waiting.load(Ordering::SeqCst), 0);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let global = GlobalBudget::new(4096);
+    let mut port = Budget::new(global.clone());
+    port.set_limits(4096, 512, 8);
+    let peer = port.memory_handle(PeerId(1));
+    let other = port.memory_handle(PeerId(2));
+    let held = peer.try_allocate(512).unwrap();
+    let probe = Arc::new(Probe { global: Arc::downgrade(&global), calls: AtomicUsize::new(0) });
+    let waker = Waker::from(probe.clone());
+    global.register_physical_waiter(global.new_waiter_id(), global.release_epoch(), &waker, &peer, 512, AllocationKind::Other);
+    drop(other.try_allocate(512).unwrap());
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(global.physical_waiting.load(Ordering::SeqCst), 1);
+    drop(held);
+    drop(peer.try_allocate(512).unwrap());
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn physical_waiters_keep_order_when_the_last_fits_but_a_peer_is_full() {
+    struct Record(usize, Arc<Mutex<Vec<usize>>>);
+    impl Wake for Record {
+        fn wake(self: Arc<Self>) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    let global = GlobalBudget::new(2048);
+    let mut port = Budget::new(global.clone());
+    port.set_limits(1024, 512, 8);
+    let a = port.memory_handle(PeerId(1));
+    let b = port.memory_handle(PeerId(2));
+    let mut other = Budget::new(global.clone());
+    other.set_limits(2048, 2048, 8);
+    let busy = other.memory_handle(PeerId(1));
+    let first = busy.try_allocate(1024).unwrap();
+    let second = busy.try_allocate(1024).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let epoch = global.release_epoch();
+    for (i, peer) in [&a, &a, &a, &b].into_iter().enumerate() {
+        let waker = Waker::from(Arc::new(Record(i, order.clone())));
+        global.register_physical_waiter(global.new_waiter_id(), epoch, &waker, peer, 256, AllocationKind::Other);
+    }
+    drop(first);
+    assert_eq!(*order.lock().unwrap(), [0, 1, 3]);
+    assert_eq!(global.physical_waiting.load(Ordering::SeqCst), 1);
+    drop(second);
+    assert_eq!(*order.lock().unwrap(), [0, 1, 3, 2]);
+    assert_eq!(global.physical_waiting.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn lone_physical_waiter_discards_expired_port() {
+    let global = GlobalBudget::new(4096);
+    let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+    let waker = Waker::from(counter.clone());
+    let mut other = Budget::new(global.clone());
+    let held = other.memory_handle(PeerId(1)).try_allocate(512).unwrap();
+    {
+        let mut port = Budget::new(global.clone());
+        let peer = port.memory_handle(PeerId(1));
+        global.register_physical_waiter(global.new_waiter_id(), global.release_epoch(), &waker, &peer, 4096, AllocationKind::Other);
+    }
+    drop(held);
+    assert_eq!(counter.0.load(Ordering::Relaxed), 0);
+    assert_eq!(global.physical_waiting.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&counter), 2);
+}
+
+#[test]
 fn c13_waiter_burst_one_zero_burst_ledger_and_capacity() {
     const BURST: usize = 2048;
     let global = GlobalBudget::new(512);

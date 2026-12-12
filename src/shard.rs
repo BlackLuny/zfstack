@@ -2181,17 +2181,13 @@ impl Shard {
 
     /// Check write closure without reserving budget or preparing TX backing.
     pub(crate) fn accepts_writes_for_adapter(&self, id: ConnId) -> bool {
-        self.slots.get(id.idx()).filter(|s| s.gen == id.gen()).and_then(|s| s.conn.as_ref()).is_some_and(|c| c.accepts_writes())
+        self.conn(id).is_some_and(Conn::accepts_writes)
     }
 
     /// Bytes in the connection's core send buffer (in-flight plus unsent).
     #[cfg(feature = "tokio")]
     pub(crate) fn tx_queued(&self, id: ConnId) -> Option<usize> {
-        let s = self.slots.get(id.idx())?;
-        if s.gen != id.gen() {
-            return None;
-        }
-        s.conn.as_ref().map(|c| c.tx_queued_len())
+        self.conn(id).map(Conn::tx_queued_len)
     }
 
     /// Publish the adapter TX queue length into the connection's send-side
@@ -2224,12 +2220,16 @@ impl Shard {
         self.with_conn(id, |c, ctx| c.abort(ctx));
     }
 
-    pub fn info(&self, id: ConnId) -> Option<ConnInfo> {
+    pub(crate) fn conn(&self, id: ConnId) -> Option<&Conn> {
         let s = self.slots.get(id.idx())?;
         if s.gen != id.gen() {
             return None;
         }
-        s.conn.as_ref().map(|c| c.info())
+        s.conn.as_deref()
+    }
+
+    pub fn info(&self, id: ConnId) -> Option<ConnInfo> {
+        self.conn(id).map(Conn::info)
     }
 
     #[cfg(test)]
