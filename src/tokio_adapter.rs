@@ -540,7 +540,7 @@ impl AsyncRead for TcpStream {
             if n == front.len() {
                 q.rx.pop_front();
             } else {
-                let _ = front.split_to(n);
+                bytes::Buf::advance(front, n);
             }
             q.rx_len -= n;
             consumed += n;
@@ -1258,8 +1258,11 @@ where
     fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Accepted(id) => {
-                let Some(info) = self.shard.info(id) else { return };
-                let memory = self.shard.memory_handle(info.peer);
+                // Accept only needs the endpoints. A full info snapshot also
+                // formats congestion-control diagnostics for every connection.
+                let Some(conn) = self.shard.conn(id) else { return };
+                let meta = ConnMeta { iface: conn.iface, peer: conn.peer, local: conn.local, remote: conn.remote };
+                let memory = self.shard.memory_handle(meta.peer);
                 // Reserved with the core state at SYN time; allocating here is
                 // only a fallback for a shard configured without it.
                 let reserved = self.shard.take_stream_memory(id);
@@ -1274,10 +1277,10 @@ where
                 let driver_wake = Waker::from(Arc::new(DriverWake { ctl: self.ctl.clone(), id }));
                 // Start the share-aware room at the first pump's value so an
                 // immediately-writing app does not park on a stale zero.
-                let send_room = self.shard.send_share(info.peer).min(self.stream_cfg.tx_cap as u64) as usize;
+                let send_room = self.shard.send_share(meta.peer).min(self.stream_cfg.tx_cap as u64) as usize;
                 let sh = Arc::new(Shared {
                     id,
-                    peer: info.peer,
+                    peer: meta.peer,
                     q: Mutex::new(Queues { send_room, send_limit: send_room, ..Queues::default() }),
                     ctl: self.ctl.clone(),
                     cfg: self.stream_cfg.clone(),
@@ -1292,7 +1295,6 @@ where
                     driver_wake,
                 });
                 self.streams.insert(id, sh.clone());
-                let meta = ConnMeta { iface: info.iface, peer: info.peer, local: info.local, remote: info.remote };
                 if self.accept_tx.try_send(TcpStream { sh, meta }).is_err() {
                     self.aborts.accept_backlog += 1;
                     self.shard.abort(id);

@@ -447,6 +447,7 @@ impl GlobalBudget {
     }
 
     fn wake_eligible_physical_waiters(&self) {
+        let mut last = None;
         let ready = {
             // Admission may temporarily reserve the global share before a
             // port/peer rejection rolls it back without a release event.
@@ -461,15 +462,19 @@ impl GlobalBudget {
             let mut cache_retry_selected = false;
             let len = waiters.len();
             let mut ready = Vec::new();
-            for _ in 0..len {
+            for i in 0..len {
                 let entry = waiters.pop_front().unwrap();
                 let Some((port, peer)) = entry.counters() else {
                     continue;
                 };
                 let port_key = Arc::as_ptr(&port);
                 let peer_key = Arc::as_ptr(&peer);
-                let port_selected = selected_ports.get(&port_key).copied().unwrap_or(0);
-                let peer_selected = selected_peers.get(&peer_key).copied().unwrap_or(0);
+                // Reuse occupied slots when charging this selection instead
+                // of hashing a shared port or peer a second time.
+                let port_slot = selected_ports.get_mut(&port_key);
+                let peer_slot = selected_peers.get_mut(&peer_key);
+                let port_selected = port_slot.as_deref().copied().unwrap_or(0);
+                let peer_selected = peer_slot.as_deref().copied().unwrap_or(0);
                 let tier = entry.kind.tier();
                 let peer_limit = peer.limit(self, entry.peer_limit, tier);
                 let port_limit = port.limit(self, entry.port_limit, tier);
@@ -480,13 +485,27 @@ impl GlobalBudget {
                 let cacheable = matches!(entry.kind, AllocationKind::TxBlock);
                 let cache_retry = !new_allocation_fits && cacheable && cache_available && !cache_retry_selected;
                 if peer_fits && (new_allocation_fits || cache_retry) {
+                    // No later entry can compete for the final selection.
+                    // Keep its callback inline so a lone waiter never allocates.
+                    if i + 1 == len {
+                        last = Some((entry.waker, port, peer));
+                        break;
+                    }
                     if new_allocation_fits {
                         global_selected += entry.bytes;
-                        selected_ports.insert(port_key, port_selected + entry.bytes);
+                        if let Some(used) = port_slot {
+                            *used += entry.bytes;
+                        } else {
+                            selected_ports.insert(port_key, entry.bytes);
+                        }
                     } else {
                         cache_retry_selected = true;
                     }
-                    selected_peers.insert(peer_key, peer_selected + entry.bytes);
+                    if let Some(used) = peer_slot {
+                        *used += entry.bytes;
+                    } else {
+                        selected_peers.insert(peer_key, entry.bytes);
+                    }
                     // Retain the counters for this scan so their pointer
                     // identities cannot be reused by a different peer.
                     ready.push((entry.waker, port, peer));
@@ -501,6 +520,9 @@ impl GlobalBudget {
             ready
         };
         for (waker, _port, _peer) in ready {
+            waker.wake();
+        }
+        if let Some((waker, _port, _peer)) = last {
             waker.wake();
         }
     }

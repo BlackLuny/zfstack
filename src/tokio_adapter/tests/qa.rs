@@ -9,7 +9,11 @@ use tokio::io::AsyncReadExt;
 /// Real core handshake, then an unspawned production driver. Preparation may
 /// pump; the unique-release interval below must never service the driver.
 fn prepared_stream() -> (TestRelayDriver, TcpStream) {
-    let mut sim = crate::sim::Sim::new(0xA000, StackConfig::default(), StackConfig::default(), Default::default(), Default::default());
+    prepared_stream_with_config(StackConfig::default())
+}
+
+fn prepared_stream_with_config(config: StackConfig) -> (TestRelayDriver, TcpStream) {
+    let mut sim = crate::sim::Sim::new(0xA000, config, StackConfig::default(), Default::default(), Default::default());
     sim.a.shard.set_budget_limits(1 << 20, 1 << 20, 16);
     sim.a.shard.reserve_stream_state(STREAM_STATE_BYTES);
     sim.connect(44000, Default::default());
@@ -41,6 +45,21 @@ fn prepared_stream() -> (TestRelayDriver, TcpStream) {
     };
     driver.on_event(Event::Accepted(id));
     (driver, accept_rx.try_recv().unwrap())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn accept_preserves_endpoints_and_bbr_diagnostics() {
+    let (mut driver, stream) = prepared_stream_with_config(StackConfig { cc: crate::CcAlgo::Bbr, ..Default::default() });
+    let id = stream.sh.id;
+    let info = driver.shard.info(id).unwrap();
+    let meta = stream.meta();
+    assert_eq!((meta.iface, meta.peer, meta.local, meta.remote), (info.iface, info.peer, info.local, info.remote));
+    assert!(!info.cc_debug.is_empty());
+
+    let stale = ConnId::new(id.idx() as u32, id.gen().wrapping_add(1));
+    driver.on_event(Event::Accepted(stale));
+    assert_eq!(driver.streams.len(), 1);
+    assert_eq!(driver.aborts.accept_backlog, 0);
 }
 
 struct WakeGate {
@@ -596,6 +615,25 @@ fn issue53_prepared_rx() -> (TestRelayDriver, TcpStream) {
     let stream = accept_rx.try_recv().unwrap();
     assert_eq!(stream.sh.q.lock().unwrap().rx_len, 4096);
     (driver, stream)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn partial_reads_preserve_suffix_and_report_only_consumed_bytes() {
+    let (mut driver, mut stream) = issue53_prepared_rx();
+    let mut buf = [0; 4096];
+    stream.read_exact(&mut buf[..1]).await.unwrap();
+    stream.read_exact(&mut buf[1..64]).await.unwrap();
+    {
+        let q = stream.sh.q.lock().unwrap();
+        assert_eq!((q.rx_len, q.rx_consumed_pending), (4096 - 64, 64));
+    }
+    driver.pump(stream.sh.id);
+    {
+        let q = stream.sh.q.lock().unwrap();
+        assert_eq!((q.rx_len, q.rx_consumed_pending), (4096, 0));
+    }
+    stream.read_exact(&mut buf[64..]).await.unwrap();
+    assert!(buf.iter().enumerate().all(|(i, &b)| b == pattern_byte(i as u64)));
 }
 
 /// Synchronous callbacks probe the same queue an application poll would
