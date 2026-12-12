@@ -1245,6 +1245,18 @@ impl RxQueue {
     }
     pub fn read_chunk(&mut self, max: usize) -> Option<Bytes> {
         if self.q.is_empty() {
+            if self.len == 0 {
+                return None;
+            }
+            if self.len <= max && self.tail.is_empty() {
+                if let Some(chunk) = self.charged_tail.take() {
+                    debug_assert_eq!(chunk.data.len(), self.len);
+                    let bytes = Bytes::from_owner(chunk);
+                    self.len = 0;
+                    self.trim_empty_index();
+                    return Some(bytes);
+                }
+            }
             self.seal_tail();
             self.seal_charged_tail();
         }
@@ -2661,6 +2673,33 @@ mod tests {
         assert!(tx.blocks.capacity() > 8);
         tx.consume(&mut pool, tx.len());
         assert!(tx.blocks.capacity() <= 8, "drained TX retained its peak descriptor backing");
+        assert_eq!(global.reserved(), 0);
+    }
+
+    #[test]
+    fn rx_whole_charged_tail_keeps_its_owner_and_releases_the_drained_index() {
+        let global = crate::budget::GlobalBudget::new(128 << 10);
+        let mut budget = Budget::new(global.clone());
+        budget.set_limits(128 << 10, 128 << 10, 4);
+        let mut rx = RxQueue::default();
+        assert!(rx.read_chunk(0).is_none());
+        for i in 0..9 {
+            assert!(rx.push_charged(&[i; 1024], &mut budget, PeerId(1)));
+        }
+        for i in 0..8 {
+            assert_eq!(&rx.read_chunk(1024).unwrap()[..], &[i; 1024]);
+        }
+        assert!(rx.q.capacity() > 8);
+        let last = rx.read_chunk(1024).unwrap();
+        assert!(rx.read_chunk(1024).is_none());
+        assert!(rx.is_empty());
+        assert_eq!(rx.q.capacity(), 0);
+        assert_eq!(global.reserved(), 1024 + CHUNK_METADATA_BYTES);
+        assert!(rx.push_charged(b"next", &mut budget, PeerId(1)));
+        assert_eq!(&rx.read_chunk(4).unwrap()[..], b"next");
+        drop(rx);
+        assert_eq!(&last[..], &[8; 1024]);
+        drop(last);
         assert_eq!(global.reserved(), 0);
     }
 
