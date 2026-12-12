@@ -1884,6 +1884,9 @@ impl Shard {
                     ifc.drr.recycle(peer);
                     continue;
                 };
+                // serve does not touch the DRR queues. Only the requeue
+                // below can add work for this peer before we rotate it.
+                let drained = q.is_empty();
                 let valid = self.slots[idx as usize].gen == gen && self.slots[idx as usize].conn.is_some();
                 let mut again = false;
                 if valid {
@@ -1899,8 +1902,7 @@ impl Shard {
                     self.slots[idx as usize].sched.in_ready = true;
                     ifc.drr.peer_q.get_mut(&peer).unwrap().push_back((idx, gen));
                 }
-                let q = ifc.drr.peer_q.get_mut(&peer).unwrap();
-                if q.is_empty() {
+                if drained && !again {
                     ifc.drr.recycle(peer);
                 } else {
                     ifc.drr.ready_peers.push_back(peer);
@@ -4132,6 +4134,40 @@ mod drr_reuse_tests {
 
     fn peer(n: u64) -> crate::PeerId {
         crate::PeerId(n)
+    }
+
+    #[test]
+    fn full_sink_rotates_peers_and_retries_the_last_connection() {
+        use crate::{IfaceId, OutPacket, SendResult, WriteResult};
+        use std::time::Duration;
+
+        let mut sim = crate::sim::Sim::new(174, Default::default(), Default::default(), Default::default(), Default::default());
+        for (port, owner) in [(41000, 1), (41001, 2), (41002, 2)] {
+            sim.connect_as(peer(owner), port, Default::default());
+            sim.run_until(sim.now + Duration::from_millis(100));
+        }
+        assert_eq!(sim.a.accepted.len(), 3);
+        let shard = &mut sim.a.shard;
+        for (&id, byte) in sim.a.accepted.iter().zip([1, 2, 3]) {
+            assert_eq!(shard.write(id, &[byte]), WriteResult::Written(1));
+        }
+
+        // Peer 1 has no other ready connection. Its queue must survive Full.
+        let mut attempts = Vec::new();
+        shard.run(sim.now, &mut |_: IfaceId, pkt: &OutPacket<'_>| {
+            attempts.push((pkt.peer, pkt.payload[0][0]));
+            SendResult::Full
+        });
+        assert_eq!(attempts, [(peer(1), 1)]);
+        shard.egress_released(sim.a.iface);
+        let mut sent = Vec::new();
+        shard.run(sim.now, &mut |_: IfaceId, pkt: &OutPacket<'_>| {
+            sent.push((pkt.peer, pkt.payload[0][0]));
+            SendResult::Accepted
+        });
+        assert_eq!(sent, [(peer(2), 2), (peer(1), 1), (peer(2), 3)]);
+        let drr = &shard.ifaces[sim.a.iface.0 as usize].as_ref().unwrap().drr;
+        assert!(drr.ready_peers.is_empty() && drr.peer_q.is_empty());
     }
 
     /// Thread-local allocation counters for the reuse tests. `Drr` is only

@@ -410,6 +410,50 @@ impl Wake for BudgetWake {
     }
 }
 
+/// A control batch is taken by value on every drain. Keep the common
+/// single-interface case allocation-free, even after the previous drain.
+enum ReleasedIfaces {
+    Mask(u64),
+    Set(HashSet<IfaceId>),
+}
+
+impl Default for ReleasedIfaces {
+    fn default() -> Self {
+        Self::Mask(0)
+    }
+}
+
+impl ReleasedIfaces {
+    fn insert(&mut self, id: IfaceId) {
+        match self {
+            Self::Mask(bits) if u32::from(id.0) < u64::BITS => *bits |= 1u64 << id.0,
+            Self::Mask(bits) => {
+                let mut ids = HashSet::with_capacity(bits.count_ones() as usize + 1);
+                Self::Mask(*bits).for_each(|iface| {
+                    ids.insert(iface);
+                });
+                ids.insert(id);
+                *self = Self::Set(ids);
+            }
+            Self::Set(ids) => {
+                ids.insert(id);
+            }
+        }
+    }
+
+    fn for_each(self, mut release: impl FnMut(IfaceId)) {
+        match self {
+            Self::Mask(mut bits) => {
+                while bits != 0 {
+                    release(IfaceId(bits.trailing_zeros() as u16));
+                    bits &= bits - 1;
+                }
+            }
+            Self::Set(ids) => ids.into_iter().for_each(release),
+        }
+    }
+}
+
 /// Driver-side control: dirty stream list + wakeup.
 struct Ctl {
     dirty: Mutex<HashSet<ConnId>>,
@@ -419,7 +463,7 @@ struct Ctl {
 
 #[derive(Default)]
 struct PendingControl {
-    egress_released: HashSet<IfaceId>,
+    egress_released: ReleasedIfaces,
     mtu: HashMap<IfaceId, u16>,
     tx_csum: HashMap<IfaceId, bool>,
     tso: HashMap<IfaceId, u32>,
@@ -1131,9 +1175,7 @@ where
 
     fn drain_control(&mut self) {
         let pending = std::mem::take(&mut *self.ctl.pending.lock().unwrap());
-        for iface in pending.egress_released {
-            self.shard.egress_released(iface);
-        }
+        pending.egress_released.for_each(|iface| self.shard.egress_released(iface));
         for (iface, mtu) in pending.mtu {
             self.shard.set_iface_mtu(iface, mtu);
         }
@@ -1811,6 +1853,26 @@ mod tests {
     use std::sync::Mutex;
     use std::task::Wake;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn egress_release_batches_deduplicate_across_the_mask_boundary() {
+        let mut pending = PendingControl::default();
+        for batch in [&[][..], &[0, 63, 0, 63], &[0, 63, 64, 0, u16::MAX, 64, 31], &[u16::MAX, 1, 0, 1], &[0, 0]] {
+            for &id in batch {
+                pending.egress_released.insert(IfaceId(id));
+            }
+            if batch.iter().all(|&id| id < 64) {
+                assert!(matches!(pending.egress_released, ReleasedIfaces::Mask(_)));
+            }
+            let mut seen = Vec::new();
+            std::mem::take(&mut pending).egress_released.for_each(|id| seen.push(id.0));
+            seen.sort_unstable();
+            let mut expected = batch.to_vec();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(seen, expected);
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn driver_panic_is_observable_and_join_is_idempotent() {
