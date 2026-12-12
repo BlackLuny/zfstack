@@ -1296,14 +1296,38 @@ impl Budget {
     /// transient. Descriptor reservations separately enforce physical limits. The floor
     /// keeps a minimal in-flight quantum no matter the sender count.
     pub fn send_share(&self, peer: PeerId) -> u64 {
+        self.share_with_peer(peer, Self::share_blocks(self.port_limit, self.senders))
+    }
+
+    /// Within the shard, every peer sender is also a port sender. Standalone
+    /// Budget users can edit the peer table, so keep send_share general.
+    pub(crate) fn connection_send_share(&self, peer: PeerId) -> u64 {
+        if self.senders == 0 {
+            return self.clamp_share(Self::share_blocks(self.port_limit.min(self.peer_limit), 0));
+        }
+        let port = Self::share_blocks(self.port_limit, self.senders);
+        // With equal limits the port has at least as many senders. At the
+        // floor even a tighter peer limit cannot reduce the clamped share.
+        if self.port_limit == self.peer_limit || port * crate::buf::TX_BLOCK as u64 <= MIN_SEND_SHARE {
+            return self.clamp_share(port);
+        }
+        self.share_with_peer(peer, port)
+    }
+
+    fn share_with_peer(&self, peer: PeerId, port_blocks: u64) -> u64 {
+        let senders = self.peers.get(&peer).map_or(0, |p| p.senders);
+        self.clamp_share(port_blocks.min(Self::share_blocks(self.peer_limit, senders)))
+    }
+
+    fn share_blocks(limit: u64, senders: u32) -> u64 {
+        let total = limit / crate::buf::TX_BLOCK_CHARGE;
+        let n = u64::from(senders) + 1;
+        total.saturating_sub(n) / n
+    }
+
+    fn clamp_share(&self, blocks: u64) -> u64 {
         let hi = self.port_limit.min(self.peer_limit);
         let floor = MIN_SEND_SHARE.min(hi);
-        let share_blocks = |limit: u64, senders: u32| {
-            let total = limit / crate::buf::TX_BLOCK_CHARGE;
-            let n = u64::from(senders) + 1;
-            total.saturating_sub(n) / n
-        };
-        let blocks = share_blocks(self.port_limit, self.senders).min(share_blocks(self.peer_limit, self.peers.get(&peer).map_or(0, |p| p.senders)));
         (blocks * crate::buf::TX_BLOCK as u64).clamp(floor, hi)
     }
 
@@ -1973,6 +1997,41 @@ mod tests {
         assert_eq!(global.low, ((u64::MAX as u128 * 3) / 8) as u64);
         assert_eq!(global.pressure, ((u64::MAX as u128 * 5) / 8) as u64);
         assert!(global.low < global.pressure && global.pressure < global.high);
+    }
+
+    #[test]
+    fn connection_share_matches_both_limits_as_senders_join_and_leave() {
+        let block = crate::buf::TX_BLOCK_CHARGE;
+        let sizes = [0, 1, block - 1, block, block + 1, 2 * block, 3 * block - 1, 8 * block + 42, 17 * block, 1 << 26, u64::MAX / 2, u64::MAX];
+        for port in sizes {
+            for peer in sizes.into_iter().filter(|&n| n <= port) {
+                let mut b = Budget::new(GlobalBudget::new(u64::MAX));
+                b.set_limits(port, peer, 4096);
+                let check = |b: &Budget| {
+                    for id in [PeerId(0), PeerId(1), PeerId(2), PeerId(3), PeerId(99)] {
+                        assert_eq!(b.connection_send_share(id), b.send_share(id), "port={port}, peer={peer}, id={id:?}, senders={}", b.senders());
+                    }
+                };
+                check(&b);
+                for n in 0..600 {
+                    b.sender_add(PeerId(n % 4));
+                    check(&b);
+                }
+                for n in (0..600).rev() {
+                    b.sender_del(PeerId(n % 4));
+                    check(&b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_send_share_honors_the_public_peer_table() {
+        let mut b = Budget::new(GlobalBudget::new(8 << 20));
+        b.set_limits(8 << 20, 8 << 20, 128);
+        b.peers.entry(PeerId(1)).or_default().senders = 127;
+        assert_eq!(b.send_share(PeerId(1)), MIN_SEND_SHARE);
+        assert!(b.send_share(PeerId(2)) > MIN_SEND_SHARE);
     }
 
     #[test]
