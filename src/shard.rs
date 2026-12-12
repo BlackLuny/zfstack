@@ -2079,6 +2079,24 @@ impl Shard {
     }
 
     fn with_conn_inner<R>(&mut self, id: ConnId, register_writer: bool, f: impl FnOnce(&mut Conn, &mut Ctx) -> R) -> Option<R> {
+        self.apply_conn(id, f, |sh, idx| sh.after_conn_change_inner(idx, register_writer))
+    }
+
+    // Queue transfers, consumption and publishing adapter TX occupancy do
+    // not change TCP state or timer deadlines on established connections.
+    // Refresh share waiters and schedule any window update as usual.
+    fn with_adapter_queue<R>(&mut self, id: ConnId, f: impl FnOnce(&mut Conn, &mut Ctx) -> R) -> Option<R> {
+        self.apply_conn(id, f, |sh, idx| {
+            if sh.budget_blocked.is_empty() && sh.slots[idx as usize].conn.as_ref().is_some_and(|c| c.state == State::Established) {
+                sh.sync_share_waiter(idx, false);
+                sh.schedule(idx);
+            } else {
+                sh.after_conn_change(idx);
+            }
+        })
+    }
+
+    fn apply_conn<R>(&mut self, id: ConnId, f: impl FnOnce(&mut Conn, &mut Ctx) -> R, after: impl FnOnce(&mut Self, u32)) -> Option<R> {
         let s = self.slots.get_mut(id.idx())?;
         if s.gen != id.gen() {
             return None;
@@ -2086,7 +2104,7 @@ impl Shard {
         let conn = s.conn.as_deref_mut()?;
         let mut ctx = Ctx { cfg: &self.cfg, pool: &mut self.pool, budget: &mut self.budget, events: &mut self.events };
         let r = f(conn, &mut ctx);
-        self.after_conn_change_inner(id.idx() as u32, register_writer);
+        after(self, id.idx() as u32);
         Some(r)
     }
 
@@ -2108,11 +2126,11 @@ impl Shard {
         if self.is_tombstone(id) {
             return Err(ReadResult::Eof);
         }
-        self.with_conn(id, |c, ctx| c.read_chunk_for_adapter(max, ctx, now)).unwrap_or(Err(ReadResult::Closed(CloseReason::Aborted)))
+        self.with_adapter_queue(id, |c, ctx| c.read_chunk_for_adapter(max, ctx, now)).unwrap_or(Err(ReadResult::Closed(CloseReason::Aborted)))
     }
 
     pub fn consume_adapter(&mut self, now: Instant, id: ConnId, bytes: usize) {
-        self.with_conn(id, |c, ctx| c.consume_adapter(bytes, ctx, now));
+        self.with_adapter_queue(id, |c, ctx| c.consume_adapter(bytes, ctx, now));
     }
 
     fn is_tombstone(&self, id: ConnId) -> bool {
@@ -2174,7 +2192,7 @@ impl Shard {
     /// Per-connection send share of the port/peer budget (docs/design/0007).
     #[cfg(feature = "tokio")]
     pub(crate) fn send_share(&self, peer: PeerId) -> u64 {
-        self.budget.send_share(peer)
+        self.budget.connection_send_share(peer)
     }
 
     /// Check write closure without reserving budget or preparing TX backing.
@@ -2192,7 +2210,7 @@ impl Shard {
     /// accounting (docs/design/0007 §2.1).
     #[cfg(feature = "tokio")]
     pub(crate) fn set_adapter_tx(&mut self, id: ConnId, bytes: u32) {
-        self.with_conn(id, |c, ctx| c.set_adapter_tx(bytes, ctx));
+        self.with_adapter_queue(id, |c, ctx| c.set_adapter_tx(bytes, ctx));
     }
 
     /// The adapter parked the app writer on the send share
@@ -2296,6 +2314,15 @@ mod share_waiter_observation {
 
     #[test]
     fn parked_writer_gets_one_wake_when_share_grows_before_the_next_run() {
+        check_share_wake(|sh, now, id| assert_eq!(sh.read(now, id, &mut [0; 8]), ReadResult::WouldBlock));
+    }
+
+    #[test]
+    fn adapter_queue_refresh_wakes_parked_writer_before_the_next_run() {
+        check_share_wake(|sh, now, id| assert_eq!(sh.read_chunk_for_adapter(now, id, 8), Err(ReadResult::WouldBlock)));
+    }
+
+    fn check_share_wake(read: impl Fn(&mut Shard, Instant, ConnId)) {
         let cfg = StackConfig { min_prefetch: 512 << 10, prefetch_max: 512 << 10, ..StackConfig::default() };
         let mut sim = crate::sim::Sim::new(45001, cfg, StackConfig::default(), Default::default(), Default::default());
         sim.a.shard.set_budget_limits(8 << 20, 512 << 10, 8);
@@ -2314,7 +2341,7 @@ mod share_waiter_observation {
         for _ in 0..2 {
             assert_eq!(sh.write(id, &[2]), WriteResult::QuotaBlocked);
             assert_eq!(sh.write_with::<()>(id, 1, |_| panic!("no space to fill")), Ok(WriteResult::QuotaBlocked));
-            assert_eq!(sh.read(sim.now, id, &mut [0; 8]), ReadResult::WouldBlock);
+            read(sh, sim.now, id);
             assert_eq!(sh.share_blocked.len(), 1);
             assert_eq!(sh.poll_event(), None);
         }
@@ -2322,12 +2349,48 @@ mod share_waiter_observation {
         // A read can observe the larger share before the next retry scan.
         sh.budget.sender_del(PeerId(1));
         assert!(sh.send_space(id) > 0);
-        assert_eq!(sh.read(sim.now, id, &mut [0; 8]), ReadResult::WouldBlock);
+        read(sh, sim.now, id);
         assert_eq!(sh.poll_event(), Some(Event::Writable(id)));
         assert!(sh.share_blocked.is_empty());
         sh.retry_share_writers();
         assert_eq!(sh.poll_event(), None);
         assert_eq!(sh.write(id, &[9]), WriteResult::Written(1));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn adapter_queue_reopens_window_without_moving_the_send_timer() {
+        let cfg = StackConfig { init_rcv_wnd: 8192, max_rcv_buf: 8192, ..StackConfig::default() };
+        let mut sim = crate::sim::Sim::new(45002, cfg, StackConfig::default(), Default::default(), Default::default());
+        sim.a.accept_template.read_paused_until = Instant::MAX;
+        sim.connect(45002, crate::sim::AppConn { to_send: 8192, ..Default::default() });
+        sim.run_until(sim.now + Duration::from_millis(500));
+        let id = sim.a.accepted[0];
+        let sh = &mut sim.a.shard;
+        let now = sim.now;
+        let mut sink = |_: IfaceId, _: &OutPacket<'_>| SendResult::Accepted;
+        assert_eq!(sh.conn(id).unwrap().rx_available(), 8192);
+        assert_eq!(sh.write(id, &[1]), WriteResult::Written(1));
+        assert_eq!(sh.run(now, &mut sink).packets, 1);
+        let deadline = sh.conn(id).unwrap().next_deadline().unwrap();
+        assert_eq!(sh.timers.peek(), Some((deadline, id.idx() as u32)));
+
+        // Transfer alone does not reopen the window. Keep one unacknowledged
+        // byte in the core while publishing adapter occupancy and consuming RX.
+        sh.set_adapter_tx(id, 32);
+        let mut moved = 0;
+        while let Ok(chunk) = sh.read_chunk_for_adapter(now, id, 1024) {
+            assert!(!chunk.is_empty());
+            moved += chunk.len();
+        }
+        assert_eq!(moved, 8192);
+        assert_eq!(sh.run(now, &mut sink).packets, 0);
+        sh.set_adapter_tx(id, 0);
+        sh.consume_adapter(now, id, moved);
+        assert_eq!(sh.timers.peek(), Some((deadline, id.idx() as u32)));
+        assert_eq!(sh.conn(id).unwrap().next_deadline(), Some(deadline));
+        assert_eq!(sh.run(now, &mut sink).packets, 1, "window update must be scheduled immediately");
+        assert_eq!(sh.timers.peek(), Some((deadline, id.idx() as u32)));
     }
 
     #[test]

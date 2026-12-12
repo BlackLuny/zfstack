@@ -860,7 +860,7 @@ impl Conn {
     }
 
     pub fn send_space(&self, cfg: &StackConfig, budget: &Budget) -> usize {
-        self.space_with_limits(budget.send_share(self.peer), self.sndbuf_limit(cfg))
+        self.space_with_limits(budget.connection_send_share(self.peer), self.sndbuf_limit(cfg))
     }
 
     // Share and buffer limit are valid for this decision only. A write or
@@ -910,7 +910,7 @@ impl Conn {
         if !self.want_write || !self.accepted || !self.accepts_writes() {
             return;
         }
-        let share = budget.send_share(self.peer);
+        let share = budget.connection_send_share(self.peer);
         if self.space_with_limits(share, self.sndbuf_limit(cfg)) >= Self::send_low_watermark(cfg, share) {
             self.want_write = false;
             ev.push_back(Event::Writable(self.id));
@@ -923,7 +923,7 @@ impl Conn {
         if !self.want_write || !self.accepted || !self.accepts_writes() {
             return false;
         }
-        let share = budget.send_share(self.peer);
+        let share = budget.connection_send_share(self.peer);
         let limit = self.sndbuf_limit(cfg);
         share < limit && self.space_with_limits(share, limit) < Self::send_low_watermark(cfg, share).max(1)
     }
@@ -1138,7 +1138,7 @@ impl Conn {
         if !self.accepts_writes() {
             return Err(WriteResult::Closed);
         }
-        let share = ctx.budget.send_share(self.peer);
+        let share = ctx.budget.connection_send_share(self.peer);
         let limit = self.sndbuf_limit(ctx.cfg);
         let space = self.space_with_limits(share, limit);
         let n = space.min(want);
