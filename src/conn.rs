@@ -1721,9 +1721,8 @@ impl Conn {
 
         // Logical quotas stay hard. Low-unread in-order data can fall back to
         // its prepaid physical RX credit (docs/design/0010), including backing.
-        let level = ctx.budget.level_for(self.peer);
         let progress = in_order && self.rcv_charged < 2 * self.rcv_mss as u64;
-        if !in_order && level >= Pressure::Pressure {
+        if !in_order && ctx.budget.level_for(self.peer) >= Pressure::Pressure {
             self.stats.dropped_no_mem += 1;
             self.ack_need = AckNeed::Now;
             return;
@@ -3967,6 +3966,34 @@ mod rx_descriptor_tests {
             assert_eq!(ctx.budget.stats().failures().rx_chunk, 0);
             assert_eq!(conn.stats.dropped_no_mem, 1);
             assert_eq!(conn.ack_need, AckNeed::Now);
+        });
+    }
+
+    #[test]
+    fn ordered_data_keeps_quotas_and_ooo_data_still_observes_pressure() {
+        exercise(1 << 20, |conn, ctx| {
+            let hold = ctx.budget.try_allocate(conn.peer, 768 << 10).unwrap();
+            assert!(ctx.budget.level_for(conn.peer) >= Pressure::Pressure);
+            conn.process_data(Instant::ZERO, 65, IngressPayload::Borrowed(&[7; 64]), false, ctx);
+            assert_eq!((conn.rcv_nxt, conn.rcv_charged, conn.stats.dropped_no_mem), (1, 0, 1));
+            assert!(conn.ooo.is_none());
+
+            conn.process_data(Instant::ZERO, 1, IngressPayload::Borrowed(&[6; 64]), false, ctx);
+            assert_eq!((conn.rcv_nxt, conn.rcv_charged, ctx.budget.used), (65, 64, 64));
+
+            drop(hold);
+            conn.process_data(Instant::ZERO, 129, IngressPayload::Borrowed(&[8; 64]), false, ctx);
+            assert_eq!(conn.ooo.as_ref().unwrap().segments(), 1);
+            conn.process_data(Instant::ZERO, 65, IngressPayload::Borrowed(&[7; 64]), false, ctx);
+            assert_eq!((conn.rcv_nxt, conn.rcv_charged, ctx.budget.used), (193, 192, 192));
+            assert!(conn.ooo.is_none());
+
+            for byte in [6, 7, 8] {
+                let mut buf = [0; 64];
+                assert_eq!(conn.read(&mut buf, ctx, Instant::ZERO), ReadResult::Data(64));
+                assert_eq!(buf, [byte; 64]);
+            }
+            assert_eq!((conn.rcv_charged, ctx.budget.used), (0, 0));
         });
     }
 

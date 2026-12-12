@@ -636,6 +636,39 @@ async fn partial_reads_preserve_suffix_and_report_only_consumed_bytes() {
     assert!(buf.iter().enumerate().all(|(i, &b)| b == pattern_byte(i as u64)));
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dirty_batch_can_be_taken_between_two_app_reads() {
+    let (mut driver, mut stream) = issue53_prepared_rx();
+    let id = stream.sh.id;
+    let mut buf = [0; 8192];
+
+    // The driver takes its dirty batch before it locks the queue.
+    stream.read_exact(&mut buf[..64]).await.unwrap();
+    let dirty = std::mem::take(&mut *driver.ctl.dirty.lock().unwrap());
+    assert!(dirty.contains(&id));
+    stream.read_exact(&mut buf[64..2048]).await.unwrap();
+    assert!(driver.ctl.dirty.lock().unwrap().is_empty());
+    assert_eq!(stream.sh.q.lock().unwrap().rx_consumed_pending, 2048);
+    for id in dirty {
+        driver.pump(id);
+    }
+    {
+        let q = stream.sh.q.lock().unwrap();
+        assert_eq!((q.rx_consumed_pending, q.rx_len), (0, 4096));
+    }
+
+    // Once the driver resets the counter, the next read must schedule work.
+    stream.read_exact(&mut buf[2048..6144]).await.unwrap();
+    assert!(driver.ctl.dirty.lock().unwrap().remove(&id));
+    driver.pump(id);
+    stream.read_exact(&mut buf[6144..]).await.unwrap();
+    assert!(driver.ctl.dirty.lock().unwrap().remove(&id));
+    driver.pump(id);
+    let q = stream.sh.q.lock().unwrap();
+    assert_eq!((q.rx_consumed_pending, q.rx_len), (0, 0));
+    assert!(buf.iter().enumerate().all(|(i, &b)| b == pattern_byte(i as u64)));
+}
+
 /// Synchronous callbacks probe the same queue an application poll would
 /// acquire. Record contention instead of blocking or panicking under the
 /// owner's guard, so a lock-boundary regression fails without a deadlock.

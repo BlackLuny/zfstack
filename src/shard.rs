@@ -862,7 +862,9 @@ impl Shard {
             return;
         }
         if slot.conn.as_ref().is_some_and(|c| c.share_write_blocked(&self.cfg, &self.budget)) {
-            self.share_blocked.insert(key);
+            if register {
+                self.share_blocked.insert(key);
+            }
             self.share_wait_epoch.get_or_insert_with(|| self.budget.global().release_epoch());
             self.share_seen_epoch.get_or_insert_with(|| self.budget.share_epoch());
         } else {
@@ -916,8 +918,14 @@ impl Shard {
 
     /// Reschedule timers / tx after any change to a connection; reap if done.
     fn after_conn_change(&mut self, idx: u32) {
+        self.after_conn_change_inner(idx, false);
+    }
+
+    fn after_conn_change_inner(&mut self, idx: u32, register_writer: bool) {
         self.sync_counts(idx);
-        self.sync_share_waiter(idx, false);
+        // Writes can register a new waiter here. Other operations only
+        // refresh an existing one. Compaction and reaping both remove it.
+        self.sync_share_waiter(idx, register_writer);
         let gen = self.slots[idx as usize].gen;
         if !self.budget_blocked.is_empty()
             && self.slots[idx as usize].conn.as_ref().is_none_or(|c| !c.needs_record_spare())
@@ -2067,6 +2075,10 @@ impl Shard {
     // Application API
 
     fn with_conn<R>(&mut self, id: ConnId, f: impl FnOnce(&mut Conn, &mut Ctx) -> R) -> Option<R> {
+        self.with_conn_inner(id, false, f)
+    }
+
+    fn with_conn_inner<R>(&mut self, id: ConnId, register_writer: bool, f: impl FnOnce(&mut Conn, &mut Ctx) -> R) -> Option<R> {
         let s = self.slots.get_mut(id.idx())?;
         if s.gen != id.gen() {
             return None;
@@ -2074,7 +2086,7 @@ impl Shard {
         let conn = s.conn.as_deref_mut()?;
         let mut ctx = Ctx { cfg: &self.cfg, pool: &mut self.pool, budget: &mut self.budget, events: &mut self.events };
         let r = f(conn, &mut ctx);
-        self.after_conn_change(id.idx() as u32);
+        self.after_conn_change_inner(id.idx() as u32, register_writer);
         Some(r)
     }
 
@@ -2108,11 +2120,7 @@ impl Shard {
     }
 
     pub fn write(&mut self, id: ConnId, src: &[u8]) -> WriteResult {
-        let result = self.write_inner(id, src);
-        if self.slots.get(id.idx()).is_some_and(|s| s.gen == id.gen() && s.conn.is_some()) {
-            self.sync_share_waiter(id.idx() as u32, true);
-        }
-        result
+        self.with_conn_inner(id, true, |c, ctx| c.write(src, ctx)).unwrap_or(WriteResult::Closed)
     }
 
     /// Zero-copy `write`: `fill` writes up to `max` bytes directly into the
@@ -2123,11 +2131,7 @@ impl Shard {
     /// nothing and is returned as is. `fill` is not called when the
     /// connection cannot take any bytes.
     pub fn write_with<E>(&mut self, id: ConnId, max: usize, fill: impl FnOnce([&mut [u8]; 2]) -> Result<usize, E>) -> Result<WriteResult, E> {
-        let result = self.with_conn(id, |c, ctx| c.write_with(max, ctx, fill)).unwrap_or(Ok(WriteResult::Closed));
-        if self.slots.get(id.idx()).is_some_and(|s| s.gen == id.gen() && s.conn.is_some()) {
-            self.sync_share_waiter(id.idx() as u32, true);
-        }
-        result
+        self.with_conn_inner(id, true, |c, ctx| c.write_with(max, ctx, fill)).unwrap_or(Ok(WriteResult::Closed))
     }
 
     /// Adapter entry for the uninitialized relay readv path. The fill receives
@@ -2144,15 +2148,7 @@ impl Shard {
         max: usize,
         fill: impl FnOnce([&mut [std::mem::MaybeUninit<u8>]; 2]) -> Result<usize, E>,
     ) -> Result<WriteResult, E> {
-        let result = self.with_conn(id, |c, ctx| c.write_with_uninit(max, ctx, fill)).unwrap_or(Ok(WriteResult::Closed));
-        if self.slots.get(id.idx()).is_some_and(|s| s.gen == id.gen() && s.conn.is_some()) {
-            self.sync_share_waiter(id.idx() as u32, true);
-        }
-        result
-    }
-
-    fn write_inner(&mut self, id: ConnId, src: &[u8]) -> WriteResult {
-        self.with_conn(id, |c, ctx| c.write(src, ctx)).unwrap_or(WriteResult::Closed)
+        self.with_conn_inner(id, true, |c, ctx| c.write_with_uninit(max, ctx, fill)).unwrap_or(Ok(WriteResult::Closed))
     }
 
     #[cfg(feature = "tokio")]
@@ -2203,10 +2199,7 @@ impl Shard {
     /// (docs/design/0007 §2.4).
     #[cfg(feature = "tokio")]
     pub(crate) fn note_write_parked(&mut self, id: ConnId) {
-        self.with_conn(id, |c, _| c.note_write_parked());
-        if self.slots.get(id.idx()).is_some_and(|s| s.gen == id.gen() && s.conn.is_some()) {
-            self.sync_share_waiter(id.idx() as u32, true);
-        }
+        self.with_conn_inner(id, true, |c, _| c.note_write_parked());
     }
 
     pub fn shutdown_write(&mut self, id: ConnId) {
@@ -2300,6 +2293,42 @@ impl Shard {
 #[cfg(test)]
 mod share_waiter_observation {
     use super::*;
+
+    #[test]
+    fn parked_writer_gets_one_wake_when_share_grows_before_the_next_run() {
+        let cfg = StackConfig { min_prefetch: 512 << 10, prefetch_max: 512 << 10, ..StackConfig::default() };
+        let mut sim = crate::sim::Sim::new(45001, cfg, StackConfig::default(), Default::default(), Default::default());
+        sim.a.shard.set_budget_limits(8 << 20, 512 << 10, 8);
+        sim.connect(45001, Default::default());
+        sim.run_until(sim.now + Duration::from_millis(100));
+        let id = sim.a.accepted[0];
+        let sh = &mut sim.a.shard;
+        while sh.poll_event().is_some() {}
+
+        // Model a second sender on this peer, then exhaust our own share.
+        sh.budget.sender_add(PeerId(1));
+        assert_eq!(sh.write(id, &[1]), WriteResult::Written(1));
+        let room = sh.send_space(id);
+        assert!(room > 0);
+        assert_eq!(sh.write(id, &vec![3; room]), WriteResult::Written(room));
+        for _ in 0..2 {
+            assert_eq!(sh.write(id, &[2]), WriteResult::QuotaBlocked);
+            assert_eq!(sh.write_with::<()>(id, 1, |_| panic!("no space to fill")), Ok(WriteResult::QuotaBlocked));
+            assert_eq!(sh.read(sim.now, id, &mut [0; 8]), ReadResult::WouldBlock);
+            assert_eq!(sh.share_blocked.len(), 1);
+            assert_eq!(sh.poll_event(), None);
+        }
+
+        // A read can observe the larger share before the next retry scan.
+        sh.budget.sender_del(PeerId(1));
+        assert!(sh.send_space(id) > 0);
+        assert_eq!(sh.read(sim.now, id, &mut [0; 8]), ReadResult::WouldBlock);
+        assert_eq!(sh.poll_event(), Some(Event::Writable(id)));
+        assert!(sh.share_blocked.is_empty());
+        sh.retry_share_writers();
+        assert_eq!(sh.poll_event(), None);
+        assert_eq!(sh.write(id, &[9]), WriteResult::Written(1));
+    }
 
     #[test]
     #[ignore = "capacity and scan-cost observation after a real connection burst"]

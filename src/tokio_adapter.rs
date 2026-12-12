@@ -591,9 +591,12 @@ impl AsyncRead for TcpStream {
         }
         // The shard owns TCP window accounting. Report only bytes the
         // application actually copied, not chunks moved into this queue.
+        // The first read schedules a pump. A pump already processing the
+        // dirty set collects all pending consumption under this same lock.
+        let first = q.rx_consumed_pending == 0;
         q.rx_consumed_pending += consumed;
         drop(q);
-        if consumed > 0 {
+        if first && consumed > 0 {
             sh.ctl.mark(sh.id);
         }
         Poll::Ready(Ok(()))
