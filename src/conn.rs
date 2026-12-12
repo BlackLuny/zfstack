@@ -860,8 +860,13 @@ impl Conn {
     }
 
     pub fn send_space(&self, cfg: &StackConfig, budget: &Budget) -> usize {
-        let share = budget.send_share(self.peer);
-        let cap = self.sndbuf_limit(cfg).min(share);
+        self.space_with_limits(budget.send_share(self.peer), self.sndbuf_limit(cfg))
+    }
+
+    // Share and buffer limit are valid for this decision only. A write or
+    // another sender leaving can change the share before the next check.
+    fn space_with_limits(&self, share: u64, limit: u64) -> usize {
+        let cap = limit.min(share);
         let logical = cap.saturating_sub(self.tx.len() as u64) as usize;
         if share == crate::budget::MIN_SEND_SHARE {
             return logical.min(self.tx.backing_space(share as usize));
@@ -893,8 +898,7 @@ impl Conn {
         }
     }
 
-    fn send_low_watermark(&self, cfg: &StackConfig, budget: &Budget) -> usize {
-        let share = budget.send_share(self.peer);
+    fn send_low_watermark(cfg: &StackConfig, share: u64) -> usize {
         if share == 0 {
             1
         } else {
@@ -903,12 +907,11 @@ impl Conn {
     }
 
     pub(crate) fn notify_writable(&mut self, ev: &mut VecDeque<Event>, cfg: &StackConfig, budget: &Budget) {
-        if self.want_write
-            && self.accepted
-            && self.fin_off.is_none()
-            && matches!(self.state, State::Established | State::CloseWait | State::SynReceived)
-            && self.send_space(cfg, budget) >= self.send_low_watermark(cfg, budget)
-        {
+        if !self.want_write || !self.accepted || !self.accepts_writes() {
+            return;
+        }
+        let share = budget.send_share(self.peer);
+        if self.space_with_limits(share, self.sndbuf_limit(cfg)) >= Self::send_low_watermark(cfg, share) {
             self.want_write = false;
             ev.push_back(Event::Writable(self.id));
         }
@@ -917,12 +920,12 @@ impl Conn {
     /// Only share-bound writers need a retry on another connection's release.
     /// Congestion/window-bound writers continue to wait for their own ACKs.
     pub(crate) fn share_write_blocked(&self, cfg: &StackConfig, budget: &Budget) -> bool {
-        self.want_write
-            && self.accepted
-            && self.fin_off.is_none()
-            && matches!(self.state, State::Established | State::CloseWait | State::SynReceived)
-            && budget.send_share(self.peer) < self.sndbuf_limit(cfg)
-            && self.send_space(cfg, budget) < self.send_low_watermark(cfg, budget).max(1)
+        if !self.want_write || !self.accepted || !self.accepts_writes() {
+            return false;
+        }
+        let share = budget.send_share(self.peer);
+        let limit = self.sndbuf_limit(cfg);
+        share < limit && self.space_with_limits(share, limit) < Self::send_low_watermark(cfg, share).max(1)
     }
 
     /// The adapter parked the app writer while this connection held its whole
@@ -1135,14 +1138,16 @@ impl Conn {
         if !self.accepts_writes() {
             return Err(WriteResult::Closed);
         }
-        let space = self.send_space(ctx.cfg, ctx.budget);
+        let share = ctx.budget.send_share(self.peer);
+        let limit = self.sndbuf_limit(ctx.cfg);
+        let space = self.space_with_limits(share, limit);
         let n = space.min(want);
         if n == 0 {
             self.want_write = true;
             // A share-bound connection waits for any budget release or sender
             // change; a send-buffer-bound one waits for its own ACKs
             // (docs/design/0007 §2.3).
-            if ctx.budget.send_share(self.peer) < self.sndbuf_limit(ctx.cfg) {
+            if share < limit {
                 ctx.budget.stats().note_share_blocked();
                 return Err(WriteResult::QuotaBlocked);
             }
@@ -4169,7 +4174,10 @@ mod rx_descriptor_tests {
                 }
             }
             assert!(conn.share_write_blocked(ctx.cfg, ctx.budget));
+            conn.notify_writable(ctx.events, ctx.cfg, ctx.budget);
+            assert!(ctx.events.is_empty(), "no wake while this sender still holds its full share");
             ctx.budget.sender_del(PeerId(2));
+            assert!(!conn.share_write_blocked(ctx.cfg, ctx.budget), "recheck the larger share before the next ACK");
             conn.notify_writable(ctx.events, ctx.cfg, ctx.budget);
             assert_eq!(ctx.events.pop_front(), Some(Event::Writable(conn.id)));
         });
